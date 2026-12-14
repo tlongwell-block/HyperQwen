@@ -1,0 +1,372 @@
+diff --git a/hq_controls.py b/hq_controls.py
+new file mode 100644
+--- /dev/null
++++ b/hq_controls.py
+@@ -0,0 +1,82 @@
++"""Optional Qwen4 text controls for the single-device concurrent runner."""
++
++import math
++import os
++
++import torch
++
++
++def routed_count(config):
++    trained = config.num_experts_per_tok
++    count = int(os.getenv("HQ_EXPERTS", str(trained)))
++    if trained != 8 or not 1 <= count <= min(config.num_experts, 32):
++        raise ValueError("HQ_EXPERTS requires Qwen4 top-8 and a count from 1 to 32")
++    return count
++
++
++def alpha_enabled(count, scoring, normalized):
++    return (
++        os.getenv("HQ_ADAPTIVE_ALPHA") == "1"
++        and count != 8
++        and count == int(os.getenv("HQ_EXPERTS", "8"))
++        and scoring == "softmax"
++        and normalized
++    )
++
++
++def rescale(logits, weights, count):
++    # The global softmax denominator cancels. Use a common maximum so
++    # the ratio remains finite even for very large router logits.
++    values = logits.float().topk(max(count, 8), dim=-1).values
++    mass = (values - values[..., :1]).exp()
++    ratio = mass[..., :count].sum(-1, True) / mass[..., :8].sum(-1, True)
++    return weights * ratio.to(weights.dtype)
++
++
++class PhaseTemperatures:
++    # Qwen4 special tokens, not ordinary text containing the same characters.
++    START, END = 248068, 248069
++
++    @classmethod
++    def from_env(cls, size):
++        think = os.getenv("HQ_THINK_TEMP")
++        answer = os.getenv("HQ_ANSWER_TEMP")
++        if think is None and answer is None:
++            return None
++        if think is None or answer is None:
++            raise ValueError("Set HQ_THINK_TEMP and HQ_ANSWER_TEMP together")
++        return cls(size, float(think), float(answer))
++
++    def __init__(self, size, think, answer):
++        if not all(math.isfinite(x) and 0 <= x <= 2 for x in (think, answer)):
++            raise ValueError("Phase temperatures must be finite and in [0, 2]")
++        self.temps = (answer, think)
++        self.enabled = [False] * size
++        self.thinking = [False] * size
++
++    def reset(self, slot, tokens):
++        marker = next(
++            (t for t in reversed(tokens) if t in (self.START, self.END)), None
++        )
++        self.thinking[slot] = marker == self.START
++
++    def apply(self, temp, slots, tokens, positions, prefill):
++        # One accepted input per request. Never let a partial prefill chunk
++        # override the final prompt state. Keep greedy requests greedy.
++        if len(slots) != tokens.numel():
++            raise ValueError("Phase temperatures require non-speculative decoding")
++        if not any(self.enabled[i] for i in slots):
++            return
++        rows = torch.stack((tokens, positions), dim=1).tolist()
++        changed = False
++        for i, (token, pos) in zip(slots, rows):
++            if not self.enabled[i]:
++                continue
++            if pos >= prefill[i] and token in (self.START, self.END):
++                self.thinking[i] = token == self.START
++            value = self.temps[self.thinking[i]]
++            if temp.np[i] != value:
++                temp.np[i] = value
++                changed = True
++        if changed:
++            temp.copy_to_uva()
+diff --git a/hq_loop.py b/hq_loop.py
+new file mode 100644
+--- /dev/null
++++ b/hq_loop.py
+@@ -0,0 +1,158 @@
++"""Qwen4 35B gated workspace, single GPU, pass-one cache commit.
++
++Sidecar format and adaptive thresholds from rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B
++(Apache-2.0), revision ca472ca03b3ce3028adb041d2e768bde036cde47.
++"""
++
++import os
++
++import torch
++from safetensors.torch import load_file
++from torch.nn.functional import linear
++
++
++def rms(x):
++    return (x.square().mean(-1, keepdim=True) + 1e-6).sqrt()
++
++
++def match(x, ref):
++    return x * (rms(ref) / rms(x))
++
++
++def syndrome(x):
++    streams = x.float().reshape(-1, 4, 2048)
++    unit = streams / (streams.norm(dim=-1, keepdim=True) + 1e-8)
++    return 4 - unit.sum(1).square().sum(-1) / 4
++
++
++def stores(layers):
++    # Include the int8 scale and convolution state as well as the recurrence.
++    for i in range(12, 28):
++        layer = layers[i]
++        if layer.layer_type == "linear_attention":
++            yield from getattr(layer.linear_attn, "kv_cache", ())  # unbound during profiling
++        else:
++            attn = layer.self_attn
++            yield attn.kv_cache
++            yield attn.indexer.raw_key_cache.kv_cache
++            yield attn.indexer.compressed_key_cache.kv_cache
++
++
++def physical_buffers(views):
++    # Hybrid pages are shared across layer types. A dense clone per logical
++    # view duplicates the same pages and can exceed the entire cache budget.
++    seen = set()
++    for tensor in views:
++        storage = tensor.untyped_storage()
++        if not storage.nbytes() or storage.data_ptr() in seen:
++            continue
++        seen.add(storage.data_ptr())
++        yield torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(storage)
++
++
++def restore(cache, snapshot):
++    for dst, src in zip(cache, snapshot, strict=True):
++        dst.copy_(src)
++
++
++class CoreLoop:
++    @classmethod
++    def from_env(cls, config):
++        mode = os.getenv("HQ_LOOP", "1")
++        if mode == "1":
++            return None
++        if mode not in ("auto", "2", "3"):
++            raise ValueError("HQ_LOOP must be 1, 2, 3 or auto")
++        if config.parallel_config.world_size != 1 or config.speculative_config:
++            raise ValueError("HQ_LOOP requires one GPU and no speculation")
++        if not config.model_config.enforce_eager:
++            raise ValueError("HQ_LOOP requires --enforce-eager")
++        weights = load_file(os.environ["HQ_LOOP_SIDECAR"], device="cpu")
++        return cls(
++            mode,
++            {k: v.to(device="cuda", dtype=torch.float32) for k, v in weights.items()},
++        )
++
++    def __init__(self, mode, weights):
++        self.adaptive = mode == "auto"
++        self.depth = 3 if self.adaptive else int(mode)
++        self.w = weights
++
++    def gate(self, base, name, step):
++        remaining = self.depth - 2 - step
++        return (
++            self.w[base]
++            + self.w[name + "_pass"][step]
++            + self.w[name + "_rem"][remaining]
++        ).tanh()
++
++    def enter(self, anchor, previous, step):
++        a = anchor.float().reshape(-1, 4, 2048)
++        s = previous.float().reshape_as(a)
++        p = "workspace_entry."
++        ns = s / rms(s) * (1 + self.w[p + "norm_s.weight"])
++        na = a / rms(a) * (1 + self.w[p + "norm_a.weight"])
++        inputs = torch.cat((ns.flatten(1), na.flatten(1)), -1)
++        delta = linear(linear(inputs, self.w[p + "entry_a"]), self.w[p + "entry_b"])
++        state = self.gate(p + "g_state_base", p + "g_state", step)
++        mix = self.gate(p + "g_mix_base", p + "g_mix", step)
++        result = a + state * (match(ns, a) - a) + mix * match(delta.reshape_as(a), a)
++        return result.reshape_as(anchor).to(anchor.dtype)
++
++    def mix(self, x, previous, i, step):
++        p = f"cross_pass_mixers.{i}."
++        s = previous.float().reshape(-1, 4, 2048)
++        norm = s / rms(s) * (1 + self.w[p + "norm.weight"])
++        delta = linear(
++            linear(norm.flatten(1), self.w[p + "mix_a"]), self.w[p + "mix_b"]
++        )
++        gamma = self.gate(p + "gamma", p + "gamma", step)
++        scale = self.gate(p + "delta_kappa", p + "dkappa", step)
++        h = x.float().reshape_as(s)
++        result = h + scale * h + gamma * match(delta.reshape_as(h), h)
++        return result.reshape_as(x).to(x.dtype)
++
++    def run(self, layers, h, positions, previous=None, step=0):
++        for i in range(12, 28):
++            if previous is not None and i in (15, 19, 23, 27):
++                h = self.mix(h, previous, i, step)
++            layer = layers[i]
++            state = layer(
++                h,
++                None,
++                None,
++                positions,
++                input_ids=None,
++                query_start_loc=None,
++                ngram_context=None,
++            )
++            h = layer.mlp_hyper_connection.combine(*state)
++        return h
++
++    def __call__(self, layers, anchor, positions):
++        cache = tuple(physical_buffers(stores(layers)))
++        before = [t.clone() for t in cache]
++        first = self.run(layers, anchor, positions)
++        committed = [t.clone() for t in cache]
++        previous = result = first
++        unfinished = None
++        try:
++            for step in range(self.depth - 1):
++                if self.adaptive:
++                    active = syndrome(previous) > (2.536153, 2.607781)[step]
++                    if unfinished is not None:
++                        active &= unfinished
++                    unfinished = active
++                    if not active.any():
++                        break
++                restore(cache, before)
++                h = self.enter(anchor, previous, step)
++                previous = self.run(layers, h, positions, previous, step)
++                result = (
++                    torch.where(active[:, None], previous, result)
++                    if self.adaptive
++                    else previous
++                )
++            return result
++        finally:
++            restore(cache, committed)
+diff --git a/model_executor/layers/fused_moe/router/fused_topk_router.py b/model_executor/layers/fused_moe/router/fused_topk_router.py
+--- a/model_executor/layers/fused_moe/router/fused_topk_router.py
++++ b/model_executor/layers/fused_moe/router/fused_topk_router.py
+@@ -231,6 +231,9 @@
+             global_num_experts=global_num_experts,
+             eplb_state=eplb_state,
+         )
++        from vllm.hq_controls import alpha_enabled
++
++        self.hq_alpha = alpha_enabled(top_k, scoring_func, renormalize)
+         self.renormalize = renormalize
+         self.scoring_func = scoring_func
+
+@@ -266,6 +269,11 @@
+             scoring_func=self.scoring_func,
+         )
+
++        if self.hq_alpha:
++            from vllm.hq_controls import rescale
++
++            topk_weights = rescale(router_logits, topk_weights, self.top_k)
++
+         if (
+             _HQ_SHARE_TIERS
+             and _HQ_SHARE_TIERS[0][0] <= topk_ids.shape[0] <= _hq_share.MAX_ROWS
+diff --git a/model_executor/models/qwen3_next.py b/model_executor/models/qwen3_next.py
+--- a/model_executor/models/qwen3_next.py
++++ b/model_executor/models/qwen3_next.py
+@@ -246,7 +246,7 @@
+             ),
+             gate=self.gate,
+             num_experts=self.n_routed_experts,
+-            top_k=config.num_experts_per_tok,
++            top_k=getattr(self, "hq_top_k", config.num_experts_per_tok),
+             hidden_size=config.hidden_size,
+             intermediate_size=config.moe_intermediate_size,
+             renormalize=getattr(config, "norm_topk_prob", True),
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -193,6 +193,9 @@
+         prefix: str = "",
+         reduce_results: bool = True,
+     ) -> None:
++        from vllm.hq_controls import routed_count
++
++        self.hq_top_k = routed_count(vllm_config.model_config.hf_text_config)
+         super().__init__(
+             vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results
+         )
+@@ -553,6 +556,9 @@
+                 topk_indices_buffer=self.topk_indices_buffer,
+             )
+
++        from vllm.hq_loop import CoreLoop
++
++        self.hq_loop = CoreLoop.from_env(vllm_config)
+         self.start_layer, self.end_layer, self.layers = make_layers(
+             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
+         )
+@@ -687,6 +693,14 @@
+         for layer_idx, layer in islice(
+             enumerate(self.layers), self.start_layer, self.end_layer
+         ):
++            if self.hq_loop is not None and 12 <= layer_idx < 28:
++                if layer_idx == 12:
++                    hidden_states = self.layers[11].mlp_hyper_connection.combine(
++                        hidden_states, block_output, injection
++                    )
++                    hidden_states = self.hq_loop(self.layers, hidden_states, positions)
++                    block_output = injection = None
++                continue
+             last_layer = layer
+             if layer_idx + 1 < self.end_layer:
+                 self._start_layer_ple_prefetch(
+diff --git a/v1/worker/gpu/sample/sampler.py b/v1/worker/gpu/sample/sampler.py
+--- a/v1/worker/gpu/sample/sampler.py
++++ b/v1/worker/gpu/sample/sampler.py
+@@ -122,6 +122,10 @@
+
+     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
+         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
++        phase = self.req_states.hq_phase
++        if phase is not None:
++            phase.enabled[req_idx] = sampling_params.temperature > 0
++            needs_processing |= phase.enabled[req_idx]
+         may_mask = self.sampling_states.masks_logits(req_idx)
+         proc = self.thinking_budget_state.add_request(req_idx, sampling_params)
+         for processor in self.logits_processors:
+@@ -177,6 +181,10 @@
+         expanded_local_pos = input_batch.expanded_local_pos
+         pos = input_batch.positions[input_batch.logits_indices]
+         input_ids = input_batch.input_ids[input_batch.logits_indices]
++        phase = self.req_states.hq_phase
++        if phase is not None:
++            phase.apply(self.sampling_states.temperature, idx_mapping_np, input_ids, pos,
++                        self.req_states.prefill_len.np)
+         seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound.numpy()
+
+         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
+diff --git a/v1/worker/gpu/states.py b/v1/worker/gpu/states.py
+--- a/v1/worker/gpu/states.py
++++ b/v1/worker/gpu/states.py
+@@ -49,6 +49,9 @@
+         # preemption, prefill_len may be greater. Differentiating between these values
+         # is crucial, as certain features such as prompt logprobs or frequency penalties
+         # must treat prompt and output tokens separately.
++        from vllm.hq_controls import PhaseTemperatures
++
++        self.hq_phase = PhaseTemperatures.from_env(self.max_num_reqs)
+         self.prompt_len = UvaBackedTensor(self.max_num_reqs, dtype=torch.int32)
+         self.prefill_len = UvaBackedTensor(self.max_num_reqs, dtype=torch.int32)
+         # total_len = prompt_len + output_len. It grows as the request progresses.
+@@ -109,6 +112,8 @@
+         )
+         self.prefill_len.np[req_idx] = prefill_len
+         self.total_len.stage_write_elem(req_idx, prefill_len)
++        if self.hq_phase is not None:
++            self.hq_phase.reset(req_idx, all_token_ids)
+         self.all_token_ids.stage_write(req_idx, 0, all_token_ids)
+         self.num_computed_prefill_tokens[req_idx] = num_computed_tokens
+         self.num_computed_tokens_np[req_idx] = num_computed_tokens

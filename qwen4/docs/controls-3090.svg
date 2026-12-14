@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="591" viewBox="0 0 940 591" role="img" aria-labelledby="title desc">
+<title id="title">Qwen4 on RTX 3090 · aggregate decode throughput</title>
+<desc id="desc">Median tokens per second over three warm runs. Horizontal whiskers show minimum to maximum.</desc>
+<rect width="940" height="591" rx="16" fill="#101c2d"/>
+<g font-family="system-ui,sans-serif" fill="#f1f6fc">
+<text x="32" y="46" font-size="25" font-weight="700">Qwen4 · RTX 3090</text>
+<text x="32" y="76" font-size="16" fill="#b9ccdf">4 concurrent requests × 256 tokens   /   median decode tok/s   /   whiskers show the 3-run range</text>
+<path stroke="#314458" d="M265.0 118v410"/><text x="265.0" y="110" fill="#b9ccdf" text-anchor="middle" font-size="14">0</text>
+<path stroke="#314458" d="M360.0 118v410"/><text x="360.0" y="110" fill="#b9ccdf" text-anchor="middle" font-size="14">100</text>
+<path stroke="#314458" d="M455.0 118v410"/><text x="455.0" y="110" fill="#b9ccdf" text-anchor="middle" font-size="14">200</text>
+<path stroke="#314458" d="M550.0 118v410"/><text x="550.0" y="110" fill="#b9ccdf" text-anchor="middle" font-size="14">300</text>
+<path stroke="#314458" d="M645.0 118v410"/><text x="645.0" y="110" fill="#b9ccdf" text-anchor="middle" font-size="14">400</text>
+<path stroke="#314458" d="M740.0 118v410"/><text x="740.0" y="110" fill="#b9ccdf" text-anchor="middle" font-size="14">500</text>
+<path stroke="#314458" d="M835.0 118v410"/><text x="835.0" y="110" fill="#b9ccdf" text-anchor="middle" font-size="14">600</text>
+<text x="32" y="147" font-size="16">Default · 8 experts</text><rect x="265" y="128" width="462.22" height="26" rx="4" fill="#a1b5cc"/><path d="M725.04 135v12m0 -6H728.62m0 -6v12" stroke="#ffb35e" stroke-width="2.5"/><text x="905" y="147" font-size="17" text-anchor="end">486.5</text>
+<text x="32" y="198" font-size="16">Phase temperatures</text><rect x="265" y="179" width="295.44" height="26" rx="4" fill="#60d9bf"/><path d="M550.18 186v12m0 -6H566.59m0 -6v12" stroke="#ffb35e" stroke-width="2.5"/><text x="905" y="198" font-size="17" text-anchor="end">311.0</text>
+<text x="32" y="249" font-size="16">6 experts</text><rect x="265" y="230" width="490.77" height="26" rx="4" fill="#60d9bf"/><path d="M730.51 237v12m0 -6H756.08m0 -6v12" stroke="#ffb35e" stroke-width="2.5"/><text x="905" y="249" font-size="17" text-anchor="end">516.6</text>
+<text x="32" y="300" font-size="16">6 experts + adaptive α</text><rect x="265" y="281" width="439.90" height="26" rx="4" fill="#60d9bf"/><path d="M704.38 288v12m0 -6H705.01m0 -6v12" stroke="#ffb35e" stroke-width="2.5"/><text x="905" y="300" font-size="17" text-anchor="end">463.1</text>
+<text x="32" y="351" font-size="16">Eager · 8 experts</text><rect x="265" y="332" width="36.94" height="26" rx="4" fill="#a1b5cc"/><path d="M299.90 339v12m0 -6H305.50m0 -6v12" stroke="#ffb35e" stroke-width="2.5"/><text x="905" y="351" font-size="17" text-anchor="end">38.9</text>
+<text x="32" y="402" font-size="16">Adaptive loop</text><rect x="265" y="383" width="17.66" height="26" rx="4" fill="#81b6ff"/><path d="M279.98 390v12m0 -6H284.78m0 -6v12" stroke="#ffb35e" stroke-width="2.5"/><text x="905" y="402" font-size="17" text-anchor="end">18.6</text>
+<text x="32" y="453" font-size="16">Three passes</text><rect x="265" y="434" width="19.41" height="26" rx="4" fill="#81b6ff"/><path d="M284.26 441v12m0 -6H284.77m0 -6v12" stroke="#ffb35e" stroke-width="2.5"/><text x="905" y="453" font-size="17" text-anchor="end">20.4</text>
+<text x="32" y="504" font-size="16">All three controls</text><rect x="265" y="485" width="11.35" height="26" rx="4" fill="#81b6ff"/><path d="M275.82 492v12m0 -6H277.05m0 -6v12" stroke="#ffb35e" stroke-width="2.5"/><text x="905" y="504" font-size="17" text-anchor="end">11.9</text>
+<text x="32" y="563" font-size="15" fill="#b9ccdf">Low reasoning · fixed output length · loop modes use eager execution · higher is faster</text>
+</g></svg>

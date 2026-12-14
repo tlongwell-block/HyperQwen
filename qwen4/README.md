@@ -72,6 +72,8 @@ downloads a 0.8 GB drafter as well. [All results, and field reports from other c
 
 ## Options
 
+See [experimental inference controls](docs/inference-controls.md) for phase temperatures, calibrated expert counts and learned middle-layer passes.
+
 Each goes in front of the `up` line, as `MODE` does. An `up` without it starts the server without it, so what
 should stay goes into a file named `.env` next to `docker-compose.yml`: `cp .env.example .env`, and take the `#`
 off the lines you want.
