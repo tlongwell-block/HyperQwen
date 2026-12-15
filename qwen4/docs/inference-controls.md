@@ -14,7 +14,8 @@ that enable sampling. An explicit greedy request stays greedy. The last Qwen4
 thinking delimiter in the prompt initializes the phase for each request. After
 the closing delimiter the next token uses the answer temperature. Plain prompts
 start in answer mode. This does not enable thinking or change the token budget.
-Tracking the input token synchronizes with the host on sampled steps.
+The sampler tracks phase changes on the GPU. A zero phase temperature uses
+greedy selection for that phase.
 
 ## Routed expert count and adaptive α
 
@@ -47,9 +48,11 @@ The adaptive mode selects each row's output after one to three passes through
 layers 12–27. It measures disagreement among four normalized hidden streams at
 layer 27, with exit thresholds 2.536153 and 2.607781. The learned entry mixes
 the core input and previous exit. Additional mixers run before layers 15, 19,
-23 and 27. If any row needs another pass, the batch runs that pass together.
+23 and 27. During graph replay the whole batch runs all three passes.
+A GPU mask selects each row’s exit independently. Outside capture and replay,
+the loop can stop when every row has exited.
 
-The eager implementation saves the incoming and first-pass core caches,
+The loop saves the incoming and first-pass core caches,
 including convolution, recurrent state, quantization scales and attention
 indices. Extra passes start from the incoming state. Only the first pass
 persists. Snapshot memory and copy time grow with the allocated cache pool.
@@ -66,25 +69,31 @@ rounds with four concurrent requests. All rates are aggregate tokens per second.
 
 | Configuration | Median decode tok/s | Decode range | Median overall tok/s |
 |---|---:|---:|---:|
-| Default · 8 experts | 486.5 | 484.3–488.0 | 469.5 |
-| Phase temperatures | 311.0 | 300.2–317.5 | 300.9 |
-| 6 experts | 516.6 | 490.0–516.9 | 490.9 |
-| 6 experts + adaptive α | 463.1 | 462.5–463.2 | 444.4 |
-| Eager · 8 experts | 38.9 | 36.7–42.6 | 38.7 |
-| Adaptive loop | 18.6 | 15.8–20.8 | 18.5 |
-| Three passes | 20.4 | 20.3–20.8 | 20.4 |
-| All three controls | 11.9 | 11.4–12.7 | 11.9 |
+| Default · 8 experts | 485.7 | 484.0–486.3 | 470.7 |
+| 8 experts + adaptive α | 482.0 | 481.7–484.4 | 467.9 |
+| Phase temperatures | 482.3 | 482.3–486.4 | 467.7 |
+| 6 experts | 523.4 | 518.3–525.0 | 505.1 |
+| 6 experts + adaptive α | 468.7 | 468.4–469.6 | 454.7 |
+| Eager · 8 experts | 37.9 | 35.9–41.1 | 37.6 |
+| Adaptive loop | 212.8 | 212.4–213.3 | 208.5 |
+| Three passes | 213.0 | 212.8–213.0 | 209.0 |
+| All three controls | 205.9 | 205.7–206.2 | 202.3 |
 
-Six experts without calibration gave the highest median in this test.
-Disabling CUDA graphs alone brought the default to 38.9 tok/s. Adding the
-adaptive loop brought it to 18.6 tok/s. With all three controls enabled,
-none of the twelve measured requests produced visible answer text.
+At eight experts adaptive α is an identity. Its 482.0 tok/s and the default
+485.7 tok/s have overlapping three-run ranges. With six experts calibration
+changes the routed weights and adds a reduction (468.7 versus 523.4 tok/s).
+
+The sampler tracks temperatures on the GPU (482.3 tok/s). Graph replay runs
+all three passes even when some rows exit early, so adaptive and fixed loops
+have similar costs (212.8 and 213.0 tok/s). Only the eager baseline disables
+CUDA graphs. Both the six-expert run without calibration and the combined
+run spent the entire budget on reasoning in all twelve requests per setting.
 This short test establishes neither answer quality nor long-context capacity.
 Outputs can vary across runs even with fixed seeds.
 
 The benchmark measures throughput, including reasoning tokens. It does not
-score answers. Three of the four baseline prompts were still reasoning at
-the 256-token limit in every measured round.
+score answers. Only two of the twelve baseline requests returned visible
+answer text before the 256-token limit.
 
 Run the server once per configuration. Start with the following environment
 and add the switches above before launching the server.
@@ -101,7 +110,7 @@ top-p 0.8 and a fixed seed per prompt. A 32-token warmup precedes three
 256-token rounds. Decode throughput divides 1,020 tokens by elapsed time from
 the earliest nonempty reasoning or answer delta to the last stream closing.
 Overall throughput counts all 1,024 tokens from the earliest request start.
-Loop rows include the cost of eager execution and cache snapshots.
+Loop rows include the cost of cache snapshots and repeated layers.
 
 Run `python qwen4/bench/test_controls.py` in the patched environment for the
 numerical, request-state and cache tests.
@@ -112,6 +121,7 @@ loop run also sets `HQ_LOOP_SIDECAR` to the pinned file above.
 | Configuration | Overrides |
 |---|---|
 | Default | None |
+| Eight experts with adaptive α | `HQ_ADAPTIVE_ALPHA=1` |
 | Phase temperatures | `HQ_THINK_TEMP=1 HQ_ANSWER_TEMP=0.4` |
 | Six experts | `HQ_EXPERTS=6` |
 | Six experts with adaptive α | `HQ_EXPERTS=6 HQ_ADAPTIVE_ALPHA=1` |
