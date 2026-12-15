@@ -48,6 +48,21 @@ HOST_KV=$((10#$HOST_KV))
 case "${VISION:-0}" in 0|1) ;; *) echo "VISION=$VISION: 1 = images, 0 = text only" >&2; exit 2 ;; esac
 vision=${VISION:-0}
 for a in "$@"; do [ "$a" != --no-language-model-only ] || vision=1; done
+# Experimental text controls. Keep graph and cache assumptions explicit.
+if [[ -n ${HQ_THINK_TEMP+x}${HQ_ANSWER_TEMP+x}${HQ_EXPERTS+x}${HQ_ADAPTIVE_ALPHA+x} || ${HQ_LOOP:-1} != 1 ]]; then
+  [[ $MODE == conc && $HOST_KV == 0 && $vision == 0 ]] || {
+    echo "Inference controls require MODE=conc HOST_KV=0 VISION=0" >&2; exit 2; }
+  [[ ${HQ_ADAPTIVE_ALPHA:-0} =~ ^[01]$ ]] || { echo "HQ_ADAPTIVE_ALPHA must be 0 or 1" >&2; exit 2; }
+  if [[ -n ${HQ_EXPERTS+x} ]]; then
+    export HQ_MOE_SHARE=${HQ_MOE_SHARE:-0}
+    [[ $HQ_MOE_SHARE == 0 ]] || { echo "Set HQ_MOE_SHARE=0 with HQ_EXPERTS" >&2; exit 2; }
+  fi
+  if [[ ${HQ_LOOP:-1} != 1 ]]; then
+    [[ -f ${HQ_LOOP_SIDECAR:-} ]] || { echo "Set HQ_LOOP_SIDECAR to a safetensors file" >&2; exit 2; }
+    KVM=${KVM:-320000000}
+    SEQS=${SEQS:-4}
+  fi
+fi
 # MODE=agent: one coding agent or chat app (Hermes, Cline, Open WebUI). Such a client sends its tools and the whole
 # conversation with every request and asks for tens of thousands of tokens of context, where the modes ship with
 # 4,096 for speed. It is MODE=mtp with requests of up to 98,304 tokens, one at a time, and prefix caching, so that
