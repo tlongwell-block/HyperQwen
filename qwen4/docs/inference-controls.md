@@ -74,6 +74,8 @@ rounds with four concurrent requests. All rates are aggregate tokens per second.
 | Phase temperatures | 482.3 | 482.3–486.4 | 467.7 |
 | 6 experts | 523.4 | 518.3–525.0 | 505.1 |
 | 6 experts + adaptive α | 468.7 | 468.4–469.6 | 454.7 |
+| 16 experts | 375.8 | 375.7–377.0 | 368.5 |
+| 16 experts + adaptive α | 345.8 | 344.0–346.0 | 340.0 |
 | Eager · 8 experts | 37.9 | 35.9–41.1 | 37.6 |
 | Adaptive loop | 212.8 | 212.4–213.3 | 208.5 |
 | Three passes | 213.0 | 212.8–213.0 | 209.0 |
@@ -82,6 +84,8 @@ rounds with four concurrent requests. All rates are aggregate tokens per second.
 At eight experts adaptive α is an identity. Its 482.0 tok/s and the default
 485.7 tok/s have overlapping three-run ranges. With six experts calibration
 changes the routed weights and adds a reduction (468.7 versus 523.4 tok/s).
+
+With 16 experts the median was 375.8 tok/s without calibration and 345.8 tok/s with adaptive α. Both runs use all 16 selected experts per token. Visible answers appeared in 4 of 12 requests without calibration and 0 of 12 with it. Adaptive α changes their weights while keeping the count fixed.
 
 The sampler tracks temperatures on the GPU (482.3 tok/s). Graph replay runs
 all three passes even when some rows exit early, so adaptive and fixed loops
@@ -125,6 +129,8 @@ loop run also sets `HQ_LOOP_SIDECAR` to the pinned file above.
 | Phase temperatures | `HQ_THINK_TEMP=1 HQ_ANSWER_TEMP=0.4` |
 | Six experts | `HQ_EXPERTS=6` |
 | Six experts with adaptive α | `HQ_EXPERTS=6 HQ_ADAPTIVE_ALPHA=1` |
+| 16 experts | `HQ_EXPERTS=16` |
+| 16 experts with adaptive α | `HQ_EXPERTS=16 HQ_ADAPTIVE_ALPHA=1` |
 | Eager baseline | Append `--enforce-eager` to the default launch command |
 | Adaptive loop | `HQ_LOOP=auto` |
 | Three passes | `HQ_LOOP=3` |
