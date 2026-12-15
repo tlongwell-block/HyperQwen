@@ -2,9 +2,8 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-import numpy as np
 import torch
 
 from vllm.hq_controls import PhaseTemperatures, rescale, routed_count
@@ -14,24 +13,78 @@ from vllm.hq_loop import CoreLoop, physical_buffers, syndrome
 class Controls(unittest.TestCase):
     def test_mixed_phases(self):
         phases = PhaseTemperatures(3, 1.2, 0)
-        phases.enabled = [True, True, False]
         phases.reset(0, [phases.START, 10])
         phases.reset(1, [phases.START, phases.END])
-        temp = SimpleNamespace(np=np.array([0.7, 0.7, 0.0]), copy_to_uva=Mock())
+        phases.reset(2, [phases.START])
+        requested = torch.tensor([0.7, 1.0, 0.0])
+        lengths = torch.tensor([2, 2, 1])
         phases.apply(
-            temp,
-            [1, 0, 2],
+            requested,
+            torch.tensor([1, 0, 2]),
             torch.tensor([phases.START, 10, 1]),
             torch.tensor([0, 1, 0]),
-            [2, 2, 1],
+            lengths,
         )
-        np.testing.assert_allclose(temp.np, [1.2, 0, 0])
-        phases.apply(temp, [0], torch.tensor([phases.END]), torch.tensor([2]), [2])
-        np.testing.assert_allclose(temp.np, 0)
+        torch.testing.assert_close(phases.values, torch.tensor([1.2, 0, 0]))
+        phases.apply(
+            requested,
+            torch.tensor([0]),
+            torch.tensor([phases.END]),
+            torch.tensor([2]),
+            lengths,
+        )
+        torch.testing.assert_close(phases.values, torch.zeros(3))
         phases.reset(0, [phases.END, phases.START])
-        self.assertTrue(phases.thinking[0])
+        self.assertAlmostEqual(phases.values[0].item(), 1.2)
         phases.reset(0, [42])
-        self.assertFalse(phases.thinking[0])
+        self.assertEqual(phases.values[0].item(), 0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA graphs")
+    def test_graph_replay(self):
+        # Capture with every row exiting immediately, then change the mask
+        # and cache contents without recapturing.
+        x = torch.ones(2, 8192, device="cuda")
+        cache = torch.zeros(1, device="cuda")
+        loop = CoreLoop("auto", {})
+        loop.enter = lambda a, prev, step: prev
+
+        def run(layers, h, positions, previous=None, step=0):
+            cache.add_(1 if previous is None else 9)
+            return h * 2
+
+        loop.run = run
+        graph = torch.cuda.CUDAGraph()
+        phases = PhaseTemperatures(2, 1.2, 0.4, "cuda")
+        slots = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+        requested = torch.ones(2, device="cuda")
+        tokens = torch.full_like(slots, phases.START)
+        lengths = torch.ones_like(slots)
+
+        def forward():
+            phases.apply(requested, slots, tokens, lengths, lengths)
+            return loop(None, x, None)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with patch("vllm.hq_loop.stores", return_value=[cache]):
+            with torch.cuda.stream(stream):
+                forward()
+            torch.cuda.current_stream().wait_stream(stream)
+            with torch.cuda.graph(graph):
+                result = forward()
+
+        for row in (1, 0):
+            cache.fill_(5)
+            x.fill_(1)
+            x[row, :4096].neg_()
+            tokens.fill_(phases.START)
+            tokens[1 - row] = phases.END
+            graph.replay()
+            torch.testing.assert_close(result[row], x[row] * 8)
+            torch.testing.assert_close(result[1 - row], x[1 - row] * 2)
+            self.assertEqual(cache.item(), 6)
+            self.assertAlmostEqual(phases.values[row].item(), 0.4)
+            self.assertAlmostEqual(phases.values[1 - row].item(), 1.2)
 
     def test_invalid(self):
         with self.assertRaises(ValueError):

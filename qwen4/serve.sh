@@ -61,7 +61,6 @@ if [[ -n ${HQ_THINK_TEMP+x}${HQ_ANSWER_TEMP+x}${HQ_EXPERTS+x}${HQ_ADAPTIVE_ALPHA
     [[ -f ${HQ_LOOP_SIDECAR:-} ]] || { echo "Set HQ_LOOP_SIDECAR to a safetensors file" >&2; exit 2; }
     KVM=${KVM:-320000000}
     SEQS=${SEQS:-4}
-    set -- --enforce-eager "$@"
   fi
 fi
 # MODE=agent: one coding agent or chat app (Hermes, Cline, Open WebUI). Such a client sends its tools and the whole
